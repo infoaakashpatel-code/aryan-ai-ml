@@ -1,7 +1,6 @@
-tensorflow
-scikit-learn
 numpy
-pillow
+pandas
+scikit-learn
 matplotlib
 joblib
 gradio
