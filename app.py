@@ -1,195 +1,219 @@
 """
-Household Waste Sorter (Project 7B, Computer Vision)
-----------------------------------------------------
+Supermarket Customer Segments (Project 6A, Unsupervised Learning)
+-----------------------------------------------------------------
 One file does everything:
-  1. Reads your photos from  data/wet , data/dry , data/recyclable
-  2. Turns each photo into 1,280 numbers with MobileNetV2 (pretrained)
-  3. Trains a baseline and a Logistic Regression model
-  4. Prints accuracy, confusion matrix, recall, worst 3 photos
-  5. Saves the model and launches a Gradio web app
+  1. Creates simulated customer data (400 rows, 4 hidden groups, seed 42)
+  2. Explores the data (describe + histogram + bar chart)
+  3. Scales the inputs and runs k-means for k = 2..8
+  4. Plots elbow (inertia) and silhouette score, picks k
+  5. Names each cluster from its column averages
+  6. Draws a 2-D PCA plot coloured by cluster
+  7. Compares clusters with the hidden groups (cross-table)
+  8. Checks stability with different random seeds (stretch)
+  9. Saves the model and launches a Gradio app
 
-Folder layout (put this file next to the "data" folder):
-    waste_sorter.py
-    data/
-        wet/         (about 40+ photos)
-        dry/         (about 40+ photos)
-        recyclable/  (about 40+ photos)
+Run locally :  python customer_segments.py
+Run in Colab:  !pip install -q -r requirements.txt   then   %run customer_segments.py
 
-Run locally :  python waste_sorter.py
-Run in Colab:  upload the zip, unzip it so a "data" folder exists, then
-               !pip install -q -r requirements.txt   and   %run waste_sorter.py
-Retrain      :  delete waste_model.pkl and run again (or use --retrain)
+Note: all numbers are SIMULATED teaching choices, not findings about a real shop.
 """
 
-import os
-import sys
-import argparse
-import numpy as np
 import joblib
+import numpy as np
+import pandas as pd
 import matplotlib
 
-matplotlib.use("Agg")  # save plots as files; works without a screen
+matplotlib.use("Agg")  # plots are saved as PNG files
 import matplotlib.pyplot as plt
-from PIL import Image
 
-from sklearn.model_selection import train_test_split
-from sklearn.linear_model import LogisticRegression
-from sklearn.dummy import DummyClassifier
-from sklearn.metrics import (accuracy_score, confusion_matrix,
-                             classification_report, ConfusionMatrixDisplay)
+from sklearn.preprocessing import StandardScaler
+from sklearn.cluster import KMeans
+from sklearn.decomposition import PCA
+from sklearn.metrics import silhouette_score, adjusted_rand_score
 
-np.random.seed(42)
+SEED = 42
+np.random.seed(SEED)
 
-# ----------------------------- settings ---------------------------------
-DATA_DIR = "data"
-CLASSES = ["wet", "dry", "recyclable"]
-MODEL_FILE = "waste_model.pkl"
-IMG_SIZE = (224, 224)
-CONFIDENCE_LIMIT = 0.6   # below this, the app says "Not sure"
-VALID_EXT = (".jpg", ".jpeg", ".png", ".webp", ".bmp")
+FEATURES = ["annual_spend", "visits_per_month", "avg_basket_value",
+            "days_since_last_visit", "discount_share_pct"]
 
-# ------------------------ feature extractor -----------------------------
-_extractor = None
+# Choose k yourself after looking at the elbow/silhouette plots.
+# The data has 4 hidden groups, so 4 is the expected answer.
+K_CHOSEN = 4
 
+MODEL_FILE = "segment_model.pkl"
 
-def get_extractor():
-    """MobileNetV2 without its last layer: photo -> 1,280 numbers."""
-    global _extractor
-    if _extractor is None:
-        from tensorflow.keras.applications import MobileNetV2
-        _extractor = MobileNetV2(weights="imagenet", include_top=False,
-                                 pooling="avg", input_shape=(224, 224, 3))
-    return _extractor
+OFFERS = {
+    "weekly family shopper": "Offer: loyalty points on weekly groceries and a family-pack bundle discount.",
+    "bargain hunter": "Offer: coupons and early access to clearance and festival sales.",
+    "occasional big spender": "Offer: free home delivery and a bonus voucher on large baskets.",
+    "lapsed customer": "Offer: 'We miss you' flat 15% off on the next visit within 14 days.",
+}
 
 
-def features_from_pil(img):
-    """Convert one PIL image into a (1, 1280) feature array."""
-    from tensorflow.keras.applications.mobilenet_v2 import preprocess_input
-    img = img.convert("RGB").resize(IMG_SIZE)
-    arr = np.expand_dims(np.array(img, dtype="float32"), axis=0)
-    arr = preprocess_input(arr)
-    return get_extractor().predict(arr, verbose=0)
+# ------------------------- 1. create the data ---------------------------
+def make_data(n_per_group=100, seed=SEED):
+    """Four hidden groups, each with different averages (mean, std)."""
+    rng = np.random.default_rng(seed)
+    groups = {
+        # name: (spend, visits, basket, days_since, discount_share)
+        "weekly family shopper":  [(90000, 15000), (12, 2),   (650, 150),  (5, 3),   (15, 8)],
+        "bargain hunter":         [(50000, 10000), (6, 2),    (550, 120),  (12, 6),  (70, 10)],
+        "occasional big spender": [(90000, 15000), (2, 1),    (3500, 600), (25, 10), (10, 6)],
+        "lapsed customer":        [(12000, 5000),  (1, 0.8),  (450, 150),  (90, 15), (30, 12)],
+    }
+    rows = []
+    for name, params in groups.items():
+        cols = [rng.normal(m, s, n_per_group) for (m, s) in params]
+        df = pd.DataFrame(np.column_stack(cols), columns=FEATURES)
+        df["hidden_group"] = name
+        rows.append(df)
+    data = pd.concat(rows, ignore_index=True)
+
+    # keep values inside the ranges given in the project statement
+    data["annual_spend"] = data["annual_spend"].clip(5000, 200000)
+    data["visits_per_month"] = data["visits_per_month"].clip(0, 20).round()
+    data["avg_basket_value"] = data["avg_basket_value"].clip(100, 5000)
+    data["days_since_last_visit"] = data["days_since_last_visit"].clip(0, 120).round()
+    data["discount_share_pct"] = data["discount_share_pct"].clip(0, 100)
+    return data.sample(frac=1, random_state=seed).reset_index(drop=True)  # shuffle
 
 
-# ----------------------------- training ---------------------------------
-def load_dataset():
-    X, y, paths = [], [], []
-    for label, cname in enumerate(CLASSES):
-        folder = os.path.join(DATA_DIR, cname)
-        if not os.path.isdir(folder):
-            sys.exit(f"Folder not found: {folder}\n"
-                     f"Create data/wet, data/dry and data/recyclable with your photos.")
-        files = [f for f in sorted(os.listdir(folder)) if f.lower().endswith(VALID_EXT)]
-        print(f"{cname:11s}: {len(files)} photos")
-        for f in files:
-            p = os.path.join(folder, f)
-            try:
-                X.append(features_from_pil(Image.open(p))[0])
-                y.append(label)
-                paths.append(p)
-            except Exception as e:  # skip broken files
-                print("  skipped", p, "->", e)
-    if len(X) < 30:
-        sys.exit("Too few photos. Collect at least 40 per class.")
-    return np.array(X), np.array(y), paths
+# ------------------------- 5. name the clusters -------------------------
+def name_clusters(centers_df):
+    """Name each cluster from its average values (works when k = 4)."""
+    k = len(centers_df)
+    if k != 4:
+        return {i: f"Segment {i}" for i in range(k)}
+    names, left = {}, set(range(k))
+    i = centers_df.loc[list(left), "days_since_last_visit"].idxmax()
+    names[i] = "lapsed customer"; left.remove(i)
+    i = centers_df.loc[list(left), "discount_share_pct"].idxmax()
+    names[i] = "bargain hunter"; left.remove(i)
+    i = centers_df.loc[list(left), "avg_basket_value"].idxmax()
+    names[i] = "occasional big spender"; left.remove(i)
+    names[left.pop()] = "weekly family shopper"
+    return names
 
 
-def train_and_evaluate():
-    print("\n=== Step 1: extracting features (first run downloads MobileNetV2) ===")
-    X, y, paths = load_dataset()
-    print("Feature table shape:", X.shape)
+def main():
+    data = make_data()
+    X = data[FEATURES]
 
-    print("\n=== Step 2: split 80% train / 20% test ===")
-    X_tr, X_te, y_tr, y_te, p_tr, p_te = train_test_split(
-        X, y, paths, test_size=0.2, random_state=42, stratify=y)
-    print("Train:", len(y_tr), " Test:", len(y_te))
+    # ----------------------------- 3. explore ---------------------------
+    print("=== Data preview ===")
+    print(data.head())
+    print("\n=== Summary ===")
+    print(data[FEATURES].describe().round(1))
 
-    print("\n=== Step 3: baseline (always predicts the most common class) ===")
-    base = DummyClassifier(strategy="most_frequent").fit(X_tr, y_tr)
-    print("Baseline accuracy: %.3f" % accuracy_score(y_te, base.predict(X_te)))
+    fig, ax = plt.subplots(1, 2, figsize=(11, 4))
+    ax[0].hist(data["annual_spend"], bins=30, color="steelblue")
+    ax[0].set_title("Distribution of annual spend"); ax[0].set_xlabel("Rs per year")
+    data.groupby("hidden_group")["discount_share_pct"].mean().plot.bar(ax=ax[1], color="orange")
+    ax[1].set_title("Average discount share by (hidden) group"); ax[1].set_ylabel("%")
+    plt.tight_layout(); plt.savefig("explore.png", dpi=150); plt.close()
+    print("Saved explore.png")
 
-    print("\n=== Step 4: main model (Logistic Regression on MobileNetV2 features) ===")
-    clf = LogisticRegression(max_iter=3000).fit(X_tr, y_tr)
-    pred = clf.predict(X_te)
-    print("Model accuracy: %.3f" % accuracy_score(y_te, pred))
-    print("\nPer-class precision / recall / F1 (recall is what matters per bin):")
-    print(classification_report(y_te, pred, target_names=CLASSES, zero_division=0))
+    # ----------------------------- 4. scale -----------------------------
+    scaler = StandardScaler()
+    X_scaled = scaler.fit_transform(X)  # k-means uses distance, so scale first
 
-    cm = confusion_matrix(y_te, pred, labels=range(len(CLASSES)))
-    print("Confusion matrix (rows = true, columns = predicted):\n", cm)
-    ConfusionMatrixDisplay(cm, display_labels=CLASSES).plot(cmap="Blues")
-    plt.title("Waste sorter: confusion matrix")
-    plt.savefig("confusion_matrix.png", dpi=150, bbox_inches="tight")
-    plt.close()
-    print("Saved confusion_matrix.png")
+    # ----------------------- k-means for k = 2..8 -----------------------
+    ks = list(range(2, 9))
+    inertias, sils = [], []
+    for k in ks:
+        km = KMeans(n_clusters=k, n_init=10, random_state=SEED).fit(X_scaled)
+        inertias.append(km.inertia_)
+        sils.append(silhouette_score(X_scaled, km.labels_))
+    print("\n=== k   inertia   silhouette ===")
+    for k, i, s in zip(ks, inertias, sils):
+        print(f"{k}   {i:9.1f}   {s:.3f}")
 
-    print("\n=== Step 5: repeat the split 3 times (small test set, so say 'about') ===")
-    scores = []
-    for seed in (1, 2, 3):
-        a, b, c, d = train_test_split(X, y, test_size=0.2, random_state=seed, stratify=y)
-        m = LogisticRegression(max_iter=3000).fit(a, c)
-        s = accuracy_score(d, m.predict(b))
-        scores.append(s)
-        print(f"  seed {seed}: accuracy {s:.3f}")
-    print("  average: %.3f" % np.mean(scores))
+    fig, ax = plt.subplots(1, 2, figsize=(11, 4))
+    ax[0].plot(ks, inertias, "o-"); ax[0].set_title("Elbow curve (inertia)")
+    ax[0].set_xlabel("k"); ax[0].set_ylabel("inertia")
+    ax[1].plot(ks, sils, "o-", color="green"); ax[1].set_title("Silhouette score")
+    ax[1].set_xlabel("k"); ax[1].set_ylabel("score")
+    plt.tight_layout(); plt.savefig("elbow_silhouette.png", dpi=150); plt.close()
+    print("Saved elbow_silhouette.png")
+    print(f"Best silhouette at k = {ks[int(np.argmax(sils))]}; you chose k = {K_CHOSEN}")
 
-    print("\n=== Step 6: the 3 photos the model got most wrong ===")
-    probs = clf.predict_proba(X_te)
-    true_conf = probs[np.arange(len(y_te)), y_te]
-    worst = np.argsort(true_conf)[:3]
-    fig, axes = plt.subplots(1, len(worst), figsize=(4 * len(worst), 4))
-    axes = np.atleast_1d(axes)
-    for ax, i in zip(axes, worst):
-        print(f"  {p_te[i]} | true: {CLASSES[y_te[i]]} | predicted: {CLASSES[pred[i]]} "
-              f"| confidence in true class: {true_conf[i]:.2f}")
-        ax.imshow(Image.open(p_te[i]).convert("RGB"))
-        ax.set_title(f"true: {CLASSES[y_te[i]]}\npred: {CLASSES[pred[i]]}")
-        ax.axis("off")
-    plt.savefig("worst_3.png", dpi=150, bbox_inches="tight")
-    plt.close()
-    print("  Saved worst_3.png  -> write a one-line guess for why each failed in your report.")
+    # ------------------------- fit the chosen model ---------------------
+    km = KMeans(n_clusters=K_CHOSEN, n_init=10, random_state=SEED).fit(X_scaled)
+    data["cluster"] = km.labels_
+    print(f"\nChosen k = {K_CHOSEN} | inertia = {km.inertia_:.1f} | "
+          f"silhouette = {silhouette_score(X_scaled, km.labels_):.3f}")
 
-    joblib.dump(clf, MODEL_FILE)
+    # ------------------- 5. cluster averages and names ------------------
+    centers = data.groupby("cluster")[FEATURES].mean().round(1)
+    names = name_clusters(centers)
+    centers["name"] = centers.index.map(names)
+    print("\n=== Cluster averages (original units) ===")
+    print(centers)
+    data["segment"] = data["cluster"].map(names)
+
+    # ----------------------------- 6. PCA plot --------------------------
+    pca = PCA(n_components=2, random_state=SEED)
+    pts = pca.fit_transform(X_scaled)
+    plt.figure(figsize=(7, 5))
+    for c in sorted(names):
+        m = data["cluster"] == c
+        plt.scatter(pts[m, 0], pts[m, 1], s=18, label=names[c])
+    plt.xlabel("PCA 1"); plt.ylabel("PCA 2"); plt.legend()
+    plt.title("Customer segments (PCA view)")
+    plt.savefig("pca_clusters.png", dpi=150, bbox_inches="tight"); plt.close()
+    print("Saved pca_clusters.png  (variance explained by 2 PCs: "
+          f"{pca.explained_variance_ratio_.sum():.0%})")
+
+    # ------------------- 7. compare with hidden groups ------------------
+    print("\n=== Cross-table: hidden group (rows) vs found segment (columns) ===")
+    print(pd.crosstab(data["hidden_group"], data["segment"]))
+    print("\nWhy no accuracy? There is no target column. The model found groups itself,")
+    print("so we judge it with inertia, silhouette score and by checking the groups make sense.")
+
+    # ------------------- 8. stability (stretch) -------------------------
+    print("\n=== Stability with different random seeds (1.0 = identical groups) ===")
+    for s in (1, 2, 3):
+        other = KMeans(n_clusters=K_CHOSEN, n_init=10, random_state=s).fit(X_scaled)
+        print(f"seed {s}: agreement with main model = "
+              f"{adjusted_rand_score(km.labels_, other.labels_):.3f}")
+
+    # ----------------------------- 9. save ------------------------------
+    joblib.dump({"scaler": scaler, "kmeans": km, "names": names,
+                 "silhouette": float(silhouette_score(X_scaled, km.labels_))}, MODEL_FILE)
     print(f"\nModel saved as {MODEL_FILE}")
-    return clf
+    return scaler, km, names, float(silhouette_score(X_scaled, km.labels_))
 
 
 # ------------------------------- app ------------------------------------
-def build_app(clf):
+def build_app(scaler, km, names, sil):
     import gradio as gr
 
-    def predict_bin(img):
-        if img is None:
-            return "Please upload a photo."
-        probs = clf.predict_proba(features_from_pil(img))[0]
-        best = int(np.argmax(probs))
-        if probs[best] < CONFIDENCE_LIMIT:
-            return "Not sure, please check the ward guide"
-        detail = ", ".join(f"{c}: {p:.2f}" for c, p in zip(CLASSES, probs))
-        return f"{CLASSES[best].upper()} bin (probability {probs[best]:.2f})\n[{detail}]"
+    def predict(annual_spend, visits, basket, days_since, discount_share):
+        row = pd.DataFrame([[annual_spend, visits, basket, days_since, discount_share]],
+                           columns=FEATURES)
+        cluster = int(km.predict(scaler.transform(row))[0])
+        seg = names[cluster]
+        offer = OFFERS.get(seg, "Offer: write a suitable offer for this segment.")
+        return (f"Segment: {seg}\n{offer}\n\n"
+                f"(Model silhouette score on training data: {sil:.2f}. "
+                f"Simulated data, for teaching only.)")
 
     return gr.Interface(
-        fn=predict_bin,
-        inputs=gr.Image(type="pil", label="Upload a photo of the household item"),
-        outputs=gr.Textbox(label="Suggested bin"),
-        title="Household Waste Sorter",
-        description="Suggests wet, dry or recyclable. Trained on a small team-made photo set, "
-                    "so it can be wrong. Check the ward guide when unsure.",
+        fn=predict,
+        inputs=[gr.Number(label="Annual spend (Rs)", value=60000),
+                gr.Slider(0, 20, step=1, value=6, label="Visits per month"),
+                gr.Number(label="Average basket value (Rs)", value=800),
+                gr.Slider(0, 120, step=1, value=10, label="Days since last visit"),
+                gr.Slider(0, 100, step=1, value=30, label="Discount share of spend (%)")],
+        outputs=gr.Textbox(label="Segment and suggested offer"),
+        title="Supermarket Customer Segments",
+        description="Groups a customer by shopping behaviour and suggests an offer.",
     )
 
 
-# ------------------------------- main -----------------------------------
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--retrain", action="store_true", help="train again even if a saved model exists")
-    args, _ = parser.parse_known_args()  # parse_known_args keeps Colab/Jupyter happy
-
-    if os.path.exists(MODEL_FILE) and not args.retrain:
-        print("Loading saved model:", MODEL_FILE)
-        model = joblib.load(MODEL_FILE)
-    else:
-        model = train_and_evaluate()
-
+    scaler, km, names, sil = main()
     # share=True gives a temporary public link (useful in Colab).
     # Record a screen demo as backup because the link expires.
-    build_app(model).launch(share=True)
+    build_app(scaler, km, names, sil).launch(share=True)
