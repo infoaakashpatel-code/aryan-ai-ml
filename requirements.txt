@@ -1,1 +1,7 @@
-
+tensorflow
+scikit-learn
+numpy
+pillow
+matplotlib
+joblib
+gradio
