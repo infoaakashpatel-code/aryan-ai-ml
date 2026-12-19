@@ -101,6 +101,11 @@ def train():
 
 
 def main():
+    # Safety guard: if main() is accidentally called twice in one run, do nothing the 2nd time.
+    if globals().get("_ALREADY_RAN"):
+        return
+    globals()["_ALREADY_RAN"] = True
+
     st.set_page_config(page_title="Supermarket Customer Segments", page_icon="🛒")
     st.title("🛒 Supermarket Customer Segments")
     st.caption("Groups a customer by shopping behaviour and suggests an offer. "
@@ -157,7 +162,6 @@ def main():
                    "that the groups make sense.")
 
 
-# IMPORTANT: this file must contain this call ONLY ONCE, at the very end.
 main()
 
 
