@@ -113,13 +113,13 @@ def main():
     # ---------------------------- app tab -------------------------------
     with tab_app:
         c1, c2 = st.columns(2)
-        spend = c1.number_input("Annual spend (Rs)", 5000, 200000, 60000, step=1000)
-        visits = c2.slider("Visits per month", 0, 20, 6)
-        basket = c1.number_input("Average basket value (Rs)", 100, 5000, 800, step=50)
-        days = c2.slider("Days since last visit", 0, 120, 10)
-        disc = st.slider("Discount share of spend (%)", 0, 100, 30)
+        spend = c1.number_input("Annual spend (Rs)", 5000, 200000, 60000, step=1000, key="spend")
+        visits = c2.slider("Visits per month", 0, 20, 6, key="visits")
+        basket = c1.number_input("Average basket value (Rs)", 100, 5000, 800, step=50, key="basket")
+        days = c2.slider("Days since last visit", 0, 120, 10, key="days")
+        disc = st.slider("Discount share of spend (%)", 0, 100, 30, key="disc")
 
-        if st.button("Predict segment", type="primary"):
+        if st.button("Predict segment", type="primary", key="predict"):
             row = pd.DataFrame([[spend, visits, basket, days, disc]], columns=FEATURES)
             cluster = int(b["km"].predict(b["scaler"].transform(row))[0])
             seg = b["names"][cluster]
@@ -157,6 +157,7 @@ def main():
                    "that the groups make sense.")
 
 
+# IMPORTANT: this file must contain this call ONLY ONCE, at the very end.
 main()
 
 
