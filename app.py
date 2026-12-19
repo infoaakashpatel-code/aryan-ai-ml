@@ -1,29 +1,50 @@
 """
-Supermarket Customer Segments (Project 6A, Unsupervised Learning)
------------------------------------------------------------------
+Supermarket Customer Segments (Project 6A, Unsupervised Learning)  -- FAST VERSION
+-----------------------------------------------------------------------------------
 One file does everything:
   1. Creates simulated customer data (400 rows, 4 hidden groups, seed 42)
-  2. Explores the data (describe + histogram + bar chart)
+  2. Explores the data (describe + 2 charts)
   3. Scales the inputs and runs k-means for k = 2..8
-  4. Plots elbow (inertia) and silhouette score, picks k
+  4. Plots elbow (inertia) + silhouette score, picks k
   5. Names each cluster from its column averages
   6. Draws a 2-D PCA plot coloured by cluster
   7. Compares clusters with the hidden groups (cross-table)
   8. Checks stability with different random seeds (stretch)
   9. Saves the model and launches a Gradio app
 
-Run locally :  python customer_segments.py
-Run in Colab:  !pip install -q -r requirements.txt   then   %run customer_segments.py
+How to run
+  Install : pip install -r requirements.txt
+  Train + app      : python customer_segments.py
+  App only (fast)  : python customer_segments.py        (2nd time: loads saved model)
+  Force retrain    : python customer_segments.py --retrain
+  Train, no app    : python customer_segments.py --no-app
+  Colab            : !pip install -q -r requirements.txt  then  !python customer_segments.py
+
+Why this version is faster
+  * Limits CPU threads BEFORE importing numpy/sklearn (stops very slow k-means
+    on many Windows/Colab machines caused by thread over-subscription).
+  * Uses n_init=3 instead of 10 (plenty for 400 rows).
+  * Imports Gradio only when the app is needed.
+  * Skips training completely on later runs if the saved model already exists.
+  * Prints how long each step takes, so you can see where time goes.
 
 Note: all numbers are SIMULATED teaching choices, not findings about a real shop.
 """
+
+import os
+import sys
+import time
+
+# Must be set before numpy / scikit-learn are imported.
+for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_v, "1")
 
 import joblib
 import numpy as np
 import pandas as pd
 import matplotlib
 
-matplotlib.use("Agg")  # plots are saved as PNG files
+matplotlib.use("Agg")  # plots are saved as PNG files, no window needed
 import matplotlib.pyplot as plt
 
 from sklearn.preprocessing import StandardScaler
@@ -40,7 +61,7 @@ FEATURES = ["annual_spend", "visits_per_month", "avg_basket_value",
 # Choose k yourself after looking at the elbow/silhouette plots.
 # The data has 4 hidden groups, so 4 is the expected answer.
 K_CHOSEN = 4
-
+N_INIT = 3          # number of k-means restarts (3 is enough for 400 rows)
 MODEL_FILE = "segment_model.pkl"
 
 OFFERS = {
@@ -49,6 +70,17 @@ OFFERS = {
     "occasional big spender": "Offer: free home delivery and a bonus voucher on large baskets.",
     "lapsed customer": "Offer: 'We miss you' flat 15% off on the next visit within 14 days.",
 }
+
+
+class Timer:
+    """Tiny helper that prints how long each step takes."""
+    def __init__(self):
+        self.t = time.time()
+
+    def lap(self, label):
+        now = time.time()
+        print(f"   [{now - self.t:5.1f}s] {label}")
+        self.t = now
 
 
 # ------------------------- 1. create the data ---------------------------
@@ -96,53 +128,60 @@ def name_clusters(centers_df):
     return names
 
 
-def main():
+# ------------------------- training pipeline ----------------------------
+def train():
+    tm = Timer()
     data = make_data()
     X = data[FEATURES]
+    tm.lap("data created")
 
-    # ----------------------------- 3. explore ---------------------------
-    print("=== Data preview ===")
+    # ----------------------------- 2. explore ---------------------------
+    print("\n=== Data preview ===")
     print(data.head())
     print("\n=== Summary ===")
     print(data[FEATURES].describe().round(1))
 
-    fig, ax = plt.subplots(1, 2, figsize=(11, 4))
+    fig, ax = plt.subplots(1, 2, figsize=(10, 4))
     ax[0].hist(data["annual_spend"], bins=30, color="steelblue")
     ax[0].set_title("Distribution of annual spend"); ax[0].set_xlabel("Rs per year")
     data.groupby("hidden_group")["discount_share_pct"].mean().plot.bar(ax=ax[1], color="orange")
     ax[1].set_title("Average discount share by (hidden) group"); ax[1].set_ylabel("%")
-    plt.tight_layout(); plt.savefig("explore.png", dpi=150); plt.close()
-    print("Saved explore.png")
+    plt.tight_layout(); plt.savefig("explore.png", dpi=100); plt.close()
+    tm.lap("explore.png saved")
 
-    # ----------------------------- 4. scale -----------------------------
+    # ----------------------------- 3. scale -----------------------------
     scaler = StandardScaler()
     X_scaled = scaler.fit_transform(X)  # k-means uses distance, so scale first
 
     # ----------------------- k-means for k = 2..8 -----------------------
     ks = list(range(2, 9))
-    inertias, sils = [], []
+    inertias, sils, fitted = [], [], {}
     for k in ks:
-        km = KMeans(n_clusters=k, n_init=10, random_state=SEED).fit(X_scaled)
-        inertias.append(km.inertia_)
-        sils.append(silhouette_score(X_scaled, km.labels_))
+        km_k = KMeans(n_clusters=k, n_init=N_INIT, random_state=SEED).fit(X_scaled)
+        fitted[k] = km_k                       # keep it, so we never fit the same k twice
+        inertias.append(km_k.inertia_)
+        sils.append(silhouette_score(X_scaled, km_k.labels_))
+    tm.lap("k-means for k = 2..8 done")
+
     print("\n=== k   inertia   silhouette ===")
     for k, i, s in zip(ks, inertias, sils):
         print(f"{k}   {i:9.1f}   {s:.3f}")
 
-    fig, ax = plt.subplots(1, 2, figsize=(11, 4))
+    # ----------------------------- 4. plots -----------------------------
+    fig, ax = plt.subplots(1, 2, figsize=(10, 4))
     ax[0].plot(ks, inertias, "o-"); ax[0].set_title("Elbow curve (inertia)")
     ax[0].set_xlabel("k"); ax[0].set_ylabel("inertia")
     ax[1].plot(ks, sils, "o-", color="green"); ax[1].set_title("Silhouette score")
     ax[1].set_xlabel("k"); ax[1].set_ylabel("score")
-    plt.tight_layout(); plt.savefig("elbow_silhouette.png", dpi=150); plt.close()
+    plt.tight_layout(); plt.savefig("elbow_silhouette.png", dpi=100); plt.close()
     print("Saved elbow_silhouette.png")
     print(f"Best silhouette at k = {ks[int(np.argmax(sils))]}; you chose k = {K_CHOSEN}")
 
-    # ------------------------- fit the chosen model ---------------------
-    km = KMeans(n_clusters=K_CHOSEN, n_init=10, random_state=SEED).fit(X_scaled)
+    # ------------------------- chosen model -----------------------------
+    km = fitted[K_CHOSEN]                      # already trained above
+    sil = float(sils[ks.index(K_CHOSEN)])
     data["cluster"] = km.labels_
-    print(f"\nChosen k = {K_CHOSEN} | inertia = {km.inertia_:.1f} | "
-          f"silhouette = {silhouette_score(X_scaled, km.labels_):.3f}")
+    print(f"\nChosen k = {K_CHOSEN} | inertia = {km.inertia_:.1f} | silhouette = {sil:.3f}")
 
     # ------------------- 5. cluster averages and names ------------------
     centers = data.groupby("cluster")[FEATURES].mean().round(1)
@@ -157,13 +196,14 @@ def main():
     pts = pca.fit_transform(X_scaled)
     plt.figure(figsize=(7, 5))
     for c in sorted(names):
-        m = data["cluster"] == c
+        m = (data["cluster"] == c).to_numpy()
         plt.scatter(pts[m, 0], pts[m, 1], s=18, label=names[c])
     plt.xlabel("PCA 1"); plt.ylabel("PCA 2"); plt.legend()
     plt.title("Customer segments (PCA view)")
-    plt.savefig("pca_clusters.png", dpi=150, bbox_inches="tight"); plt.close()
+    plt.savefig("pca_clusters.png", dpi=100, bbox_inches="tight"); plt.close()
     print("Saved pca_clusters.png  (variance explained by 2 PCs: "
           f"{pca.explained_variance_ratio_.sum():.0%})")
+    tm.lap("plots saved")
 
     # ------------------- 7. compare with hidden groups ------------------
     print("\n=== Cross-table: hidden group (rows) vs found segment (columns) ===")
@@ -174,20 +214,23 @@ def main():
     # ------------------- 8. stability (stretch) -------------------------
     print("\n=== Stability with different random seeds (1.0 = identical groups) ===")
     for s in (1, 2, 3):
-        other = KMeans(n_clusters=K_CHOSEN, n_init=10, random_state=s).fit(X_scaled)
+        other = KMeans(n_clusters=K_CHOSEN, n_init=N_INIT, random_state=s).fit(X_scaled)
         print(f"seed {s}: agreement with main model = "
               f"{adjusted_rand_score(km.labels_, other.labels_):.3f}")
 
     # ----------------------------- 9. save ------------------------------
-    joblib.dump({"scaler": scaler, "kmeans": km, "names": names,
-                 "silhouette": float(silhouette_score(X_scaled, km.labels_))}, MODEL_FILE)
-    print(f"\nModel saved as {MODEL_FILE}")
-    return scaler, km, names, float(silhouette_score(X_scaled, km.labels_))
+    bundle = {"scaler": scaler, "kmeans": km, "names": names, "silhouette": sil}
+    joblib.dump(bundle, MODEL_FILE)
+    tm.lap(f"model saved as {MODEL_FILE}")
+    return bundle
 
 
 # ------------------------------- app ------------------------------------
-def build_app(scaler, km, names, sil):
-    import gradio as gr
+def build_app(bundle):
+    import gradio as gr   # imported here so training never waits for Gradio
+
+    scaler, km = bundle["scaler"], bundle["kmeans"]
+    names, sil = bundle["names"], bundle["silhouette"]
 
     def predict(annual_spend, visits, basket, days_since, discount_share):
         row = pd.DataFrame([[annual_spend, visits, basket, days_since, discount_share]],
@@ -209,11 +252,30 @@ def build_app(scaler, km, names, sil):
         outputs=gr.Textbox(label="Segment and suggested offer"),
         title="Supermarket Customer Segments",
         description="Groups a customer by shopping behaviour and suggests an offer.",
+        flagging_mode="never",
     )
 
 
+def main():
+    retrain = "--retrain" in sys.argv
+    no_app = "--no-app" in sys.argv
+
+    if os.path.exists(MODEL_FILE) and not retrain:
+        print(f"Found {MODEL_FILE}: skipping training (use --retrain to train again).")
+        bundle = joblib.load(MODEL_FILE)
+    else:
+        bundle = train()
+
+    if no_app:
+        print("\nDone (--no-app given, app not launched).")
+        return
+
+    print("\nLaunching the app ...")
+    app = build_app(bundle)
+    # share=True gives a temporary public link (needed in Colab). Locally you can use
+    # share=False. If the link cannot be created, the local address still works.
+    app.launch(share=True)
+
+
 if __name__ == "__main__":
-    scaler, km, names, sil = main()
-    # share=True gives a temporary public link (useful in Colab).
-    # Record a screen demo as backup because the link expires.
-    build_app(scaler, km, names, sil).launch(share=True)
+    main()
